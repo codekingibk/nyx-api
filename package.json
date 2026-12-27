@@ -1,0 +1,18 @@
+{
+  "name": "nyx-api",
+  "private": true,
+  "version": "1.0.0",
+  "description": "NYX offensive agent backend — real hacking tool library + model proxy",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node src/index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
