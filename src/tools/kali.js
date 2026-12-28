@@ -113,9 +113,9 @@ defineTool({
   label: "Kali box status",
   group: "kali",
   timeoutMs: 122000,
-  brief: "Health and inventory of the NYX Kali box: uptime, load, RAM, desktop/Xvnc state, installed Kali tools, top processes.",
+  brief: "Health and inventory of the NYX Kali box: container uptime, load, cgroup RAM/CPU, file caps, desktop/Xvnc state, installed Kali tools, top processes.",
   description:
-    "Check the NYX Kali box before or after running tools on it: returns hostname, uptime, load average, RAM, desktop display/X11 socket/Xvnc state, the list of installed Kali tool binaries, and the top processes by memory. " +
+    "Check the NYX Kali box before or after running tools on it: returns hostname, container uptime (uptime_s; host_uptime_s separately), load average, cgroup RAM and CPU quota with usage, sandbox flags (NoNewPrivs, uid, sudo/raw sockets unavailable), remaining file capabilities (file_caps should be empty so tools like nmap exec cleanly), desktop display/X11 socket/Xvnc state, the list of installed Kali tool binaries, and the top processes by memory. " +
     "Also use it to wake the box (Render free instance sleeps after 15 minutes idle). No parameters.",
   parameters: { type: "object", properties: {} },
   async execute() {
