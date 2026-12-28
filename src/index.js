@@ -26,6 +26,7 @@ import "./tools/web-injection.js";
 import "./tools/web-jwt.js";
 import "./tools/web-nosql.js";
 import "./tools/code.js";
+import "./tools/kali.js";
 import "./tools/meta.js";
 import "./tools/osint-code.js";
 import "./tools/osint-dorks.js";
@@ -37,7 +38,7 @@ import "./tools/osint-pwned.js";
 import "./tools/osint-subdomains.js";
 
 const SERVICE = "nyx-api";
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const JSON_LIMIT = "16mb";
 
 const app = express();

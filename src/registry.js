@@ -7,6 +7,7 @@ export const GROUP_LABELS = {
   crypto: "Crypto & Codecs",
   payloads: "Payloads",
   code: "Code Execution",
+  kali: "Kali Box",
   meta: "Agent Utilities",
 };
 

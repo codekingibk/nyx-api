@@ -10,7 +10,7 @@ defineTool({
   parameters: {
     type: "object",
     properties: {
-      group: { type: "string", description: "Filter by group (recon, network, web, services, intel, crypto, payloads, code, meta)" },
+      group: { type: "string", description: "Filter by group (recon, network, web, services, intel, crypto, payloads, code, kali, meta)" },
       search: { type: "string", description: "Keyword search across id, label, brief and description" },
       tool_id: { type: "string", description: "Return full schema for one tool id" },
       verbose: { type: "boolean", description: "Include full descriptions and parameter schemas (default false)" },
