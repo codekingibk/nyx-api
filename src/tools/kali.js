@@ -75,11 +75,11 @@ defineTool({
   label: "Kali box shell",
   group: "kali",
   timeoutMs: 128000,
-  brief: "Run any command inside the real Kali Linux box (metasploit, nmap, sqlmap, hydra, hashcat, aircrack-ng, gobuster, ffuf, responder, impacket, gdb, radare2, etc.) as the desktop user with passwordless sudo.",
+  brief: "Run any command inside the real Kali Linux box (msfconsole, nmap, sqlmap, hydra, hashcat, john, aircrack-ng, gobuster, ffuf, nuclei, responder, impacket, netexec, gdb, radare2, etc.) as the desktop user nyx.",
   description:
     "Execute a shell command on the NYX Kali box: a full Kali rolling desktop (LXDE + VNC + GUI) running on Render, separate from this backend. " +
-    "The command runs through `bash -lc` as the desktop user `nyx` (HOME=/home/nyx, sudo works without a password). DISPLAY=:1 is exported, so GUI apps can be launched too. " +
-    "Use this whenever the job needs a real Kali tool, raw sockets, a persistent workspace or files on the box. " +
+    "The command runs through `bash -lc` as the unprivileged desktop user `nyx` (HOME=/home/nyx). Render's sandbox sets NoNewPrivs and drops NET_RAW/NET_ADMIN, so `sudo`, privilege escalation and raw-socket tricks (nmap -sS/-O, tcpdump, arp-scan, masscan, aircrack monitor mode) fail; use userland/connect techniques instead, e.g. `nmap -sT -sV -Pn` for port and service scans. DISPLAY=:1 is exported, so GUI apps can be launched too. " +
+    "Use this whenever the job needs a real Kali tool, a persistent workspace or files on the box. " +
     "Params: command (string, required), timeout_ms (default 30000, min 1000, max 120000), cwd (absolute path on the box, default /home/nyx). " +
     "Return JSON has ok, exit_code, stdout, stderr, timed_out, duration_ms. Output is capped at 200KB per stream. " +
     "For long-running commands either raise timeout_ms or detach them (nohup ... >/tmp/job.log 2>&1 &). For GUI apps append `>/dev/null 2>&1 &` so the shell returns. " +
