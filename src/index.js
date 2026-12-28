@@ -38,7 +38,7 @@ import "./tools/osint-pwned.js";
 import "./tools/osint-subdomains.js";
 
 const SERVICE = "nyx-api";
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 const JSON_LIMIT = "16mb";
 
 const app = express();
@@ -275,7 +275,8 @@ app.post("/api/agent", async (req, res) => {
       emit: send,
     });
     if (!clientGone) {
-      console.log(`${new Date().toISOString()} AGENT done model=${result.model} steps=${result.steps} aborted=${result.aborted} msgs=${result.apiHistory.length} elapsed=${Date.now() - started}ms`);
+      const compactNote = result.compaction ? ` compacted=${result.compaction.totalCovered} (${result.compaction.summarizer})` : "";
+      console.log(`${new Date().toISOString()} AGENT done model=${result.model} steps=${result.steps} aborted=${result.aborted} msgs=${result.apiHistory.length}${compactNote} elapsed=${Date.now() - started}ms`);
       send({
         type: "done",
         apiHistory: result.apiHistory,
@@ -284,6 +285,8 @@ app.post("/api/agent", async (req, res) => {
         usage: result.usage,
         model: result.model,
         finishReason: result.finishReason || null,
+        compaction: result.compaction || null,
+        context: result.context || null,
       });
     }
   } catch (e) {

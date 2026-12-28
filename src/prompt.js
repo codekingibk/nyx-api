@@ -7,7 +7,7 @@ export function rawNyxPrompt() {
   return buf.toString("utf8");
 }
 
-export function buildSystemPrompt(toolNote = "") {
+export function buildSystemPrompt(toolNote = "", compactionSummary = "") {
   const base = rawNyxPrompt();
   const runtime = [
     "",
@@ -22,5 +22,16 @@ export function buildSystemPrompt(toolNote = "") {
     toolNote ? "Enabled tools: " + toolNote : "",
     "</runtime_tools>",
   ].filter(Boolean).join("\n");
-  return base + "\n" + runtime;
+  const summary = String(compactionSummary || "").trim();
+  const compactionBlock = summary
+    ? [
+        "",
+        "<conversation_compaction>",
+        "Earlier messages in this long conversation were compacted into the handoff summary below so the thread can continue without losing context. Treat it as established state from earlier in the same conversation: continue from where it stopped instead of restarting, do not repeat completed work, and keep every exact value (IPs, ports, hashes, credentials, paths, findings) intact. If something you need is missing from the summary, say so or re-check it with a tool instead of guessing.",
+        "",
+        summary,
+        "</conversation_compaction>",
+      ].join("\n")
+    : "";
+  return base + "\n" + runtime + compactionBlock;
 }

@@ -26,11 +26,20 @@ No other secrets are needed. The 92 tools use only public endpoints (DNS, crt.sh
 - `GET /api/tools` → `{ ok, count, groups, tools: [{ id, label, group, brief, description, parameters }] }`
 - `POST /api/tool` `{ id, args }` → `{ ok: true, id, result, elapsed_ms }` or `{ ok: false, error }`
 - `POST /api/agent` SSE stream.
-  - Body: `{ history, model?, maxSteps?, temperature?, enabledTools?, disabledTools? }` — `history` is the client `apiHistory` (no system message needed; system messages are stripped).
+  - Body: `{ history, model?, maxSteps?, temperature?, enabledTools?, disabledTools? }` — `history` is the client `apiHistory` (system prompts are never taken from the client; the one exception is a flagged compaction summary, see below). `maxSteps` defaults to 16, clamped to 1–50.
   - Events (data-only lines `data: {...}\n\n`, heartbeat comments every 15s):
-    `reasoning {delta}`, `text {delta}`, `step {step}`, `tool_call {call}`, `tool_result {call}`, `status {status}`, `notice {text}`, `done {apiHistory, steps, aborted, usage, model, finishReason}`, `error {error}`.
+    `reasoning {delta}`, `text {delta}`, `step {step}`, `tool_call {call}`, `tool_result {call}`, `status {status}`, `notice {text}`, `compaction {covered, totalCovered, summarized, stubbed, kept, tokensBefore, tokensAfter, summarizer, reason, failed}`, `done {apiHistory, steps, aborted, usage, model, finishReason, compaction, context}`, `error {error}`.
   - `call` shape: `{ id, name, args, status: "running"|"done"|"error", result?, error?, startedAt, endedAt? }`.
-  - Pass the full history including the latest user message. `done.apiHistory` is the full resulting history (sanitized incoming history + assistant tool_calls messages + tool messages + final assistant message), system prompt excluded — replace the chat's `apiHistory` with it.
+  - Pass the full history including the latest user message. `done.apiHistory` is the full resulting history (a leading flagged compaction system message when earlier turns were compacted, then the kept history + assistant tool_calls messages + tool messages + final assistant message), system prompt excluded — replace the chat's `apiHistory` with it.
+
+## Context budget & auto-compaction
+
+- Budget per request: `min(200000, context_window − 24000 output reserve − 4096 summary reserve − tool definitions (~30.4k tokens for all 94 tools) − system prompt (~4.5k tokens))`. Context windows come from Sybil's public `GET /v1/models` (`context_length`, cached 10 min) with a static fallback table: DeepSeek V4.1 Flash 1214 / GLM 5.3 Flash / Qwen3 Coder Next / GLM & DeepSeek abliterated / North Alpha 1 = 262,144; MiniMax M3.1 Flash = 524,288; GPT-OSS 120B and DeepSeek V4 Flash 0731 = 131,072.
+- Token estimates use `ceil(chars / 3.2)`. Usable conversation budget: 199,120 tokens on 262k models (trigger 143,366 / keep 59,736), 200,000 on MiniMax (144,000 / 60,000), 68,048 on 128k models (48,994 / 20,414).
+- At 72% of the usable budget the agent compacts: older messages before a `user` boundary are summarized by the same model (`max_tokens: 6000`, `temperature: 0.2`, no tools) into a structured handoff summary; the newest ~30% of budget (and always the current user turn) stays verbatim. Summarizer failure falls back to a mechanical extractive digest (`summarizer: "extractive"`).
+- The summary is stored in `apiHistory` as `{ role: "system", content, nyx_compaction: { covered, at, summarizer } }`, re-injected into the system prompt inside `<conversation_compaction>` on later turns, and folded into the next summary when compaction runs again.
+- Mid-run guard before every model round (and before the step-limit wrap-up). If the current user turn alone is over budget, the oldest tool outputs outside the keep window are stubbed to a 400-char head + marker; `tool_call`/`tool_result` pairing is never broken.
+- `sanitizeHistory` hard caps (safety net only): 500 messages, 40,000 chars per message, 24,000 per tool result, 1,500,000 total chars, compaction summary capped at 16,000 chars.
 
 ## Models (Sybil allowlist)
 
@@ -46,6 +55,6 @@ Wandbox (`https://wandbox.org/api/compile.json`) is the primary sandbox: the too
 
 ## Notes
 
-- Rate limits per IP (sliding window): `/api/agent` 20/min + 200/hour, 3 concurrent; `/api/tool` 240/min + 2400/hour, 6 concurrent (global caps 12 / 16).
+- Rate limits per IP (sliding window): `/api/agent` 20/min + 200/hour, 3 concurrent; `/api/tool` 240/min + 2400/hour, 6 concurrent (global caps 12 / 16). `POST /api/agent` accepts JSON bodies up to 16 MB.
 - Tool results sent back to the model are truncated to 20k chars; per-tool timeouts fire at each tool's `timeoutMs`.
 - `src/prompt.js` holds the NYX system prompt obfuscated (XOR 0x5a + base64); no plaintext copy lives in this repo.

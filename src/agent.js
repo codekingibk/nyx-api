@@ -37,11 +37,14 @@ export function resolveModel(requested) {
 
 /* ------------------------------ history sanitizing ------------------------ */
 
-const MAX_HISTORY_MESSAGES = 50;
-const MAX_CONTENT_CHARS = 20000;
-const MAX_TOOL_CONTENT_CHARS = 16000;
+// Hard safety caps only. The real context window is enforced by the budget +
+// auto-compaction below (see "context budget & compaction").
+const MAX_HISTORY_MESSAGES = 500;
+const MAX_CONTENT_CHARS = 40000;
+const MAX_TOOL_CONTENT_CHARS = 24000;
 const MAX_TOOL_CALLS_PER_MSG = 24;
-const MAX_TOTAL_CHARS = 420000;
+const MAX_TOTAL_CHARS = 1500000;
+const MAX_COMPACTION_CHARS = 16000;
 
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -71,12 +74,31 @@ export function sanitizeHistory(rawHistory) {
   const notes = [];
   let dropped = 0;
   const cleaned = [];
-  if (!Array.isArray(rawHistory)) return { messages: [], notes: ["history was not an array"], dropped: 0 };
+  let compaction = null;
+  if (!Array.isArray(rawHistory)) return { messages: [], notes: ["history was not an array"], dropped: 0, compaction: null };
 
   for (const m of rawHistory) {
     if (!m || typeof m !== "object") { dropped++; continue; }
     const role = String(m.role || "").toLowerCase();
-    if (role === "system" || role === "developer") { dropped++; continue; }
+    if (role === "system" || role === "developer") {
+      // A previously generated handoff summary (carried in apiHistory) is kept
+      // as compaction state, never as a raw system message in the chat array.
+      const flag = m.nyx_compaction && typeof m.nyx_compaction === "object" ? m.nyx_compaction : null;
+      const text = contentToText(m.content).trim();
+      if (flag && text) {
+        let at = Number(flag.at) || 0;
+        if (at > 0 && at < 1e12) at *= 1000; // tolerate seconds
+        compaction = {
+          summary: truncate(text, MAX_COMPACTION_CHARS),
+          covered: Math.max(0, Number(flag.covered) || 0),
+          at: at || Date.now(),
+          summarizer: typeof flag.summarizer === "string" ? flag.summarizer.slice(0, 80) : "unknown",
+        };
+        continue;
+      }
+      dropped++;
+      continue;
+    }
     if (role === "user") {
       const content = truncate(contentToText(m.content).trim(), MAX_CONTENT_CHARS);
       if (!content) { dropped++; continue; }
@@ -156,15 +178,16 @@ export function sanitizeHistory(rawHistory) {
     trimStart();
   }
   let total = out.reduce((n, m) => n + contentToText(m.content).length + 80, 0);
+  let trimmed = 0;
   while (total > MAX_TOTAL_CHARS && out.length > 2) {
-    total -= contentToText(out[0].content).length + 80;
     out.shift();
     trimStart();
-    notes.push("trimmed oldest history to fit the context budget");
-    break;
+    trimmed++;
+    total = out.reduce((n, m) => n + contentToText(m.content).length + 80, 0);
   }
+  if (trimmed) notes.push(`trimmed ${trimmed} oldest history message(s) at the hard safety cap`);
   if (dropped > 0) notes.unshift(`ignored ${dropped} invalid or orphaned history message(s)`);
-  return { messages: out, notes, dropped };
+  return { messages: out, notes, dropped, compaction };
 }
 
 /* --------------------------------- toolset -------------------------------- */
@@ -226,7 +249,7 @@ const UPSTREAM_TIMEOUT_MS = 240000;
  * One streaming chat completion call to Sybil. Emits reasoning/text deltas as they arrive.
  * Returns { text, reasoning, toolCalls: [{id,name,arguments}], finishReason, usage, model }.
  */
-async function callSybil({ apiKey, model, messages, tools, toolChoice, temperature, signal, emit }) {
+async function callSybil({ apiKey, model, messages, tools, toolChoice, temperature, maxTokens, signal, emit }) {
   const base = sybilBase();
   const body = { model, messages, stream: true };
   if (tools && tools.length) {
@@ -234,6 +257,7 @@ async function callSybil({ apiKey, model, messages, tools, toolChoice, temperatu
     body.tool_choice = toolChoice || "auto";
   }
   if (typeof temperature === "number" && Number.isFinite(temperature)) body.temperature = temperature;
+  if (typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = Math.floor(maxTokens);
 
   const upstream = new AbortController();
   let timedOut = false;
@@ -397,6 +421,334 @@ async function callSybil({ apiKey, model, messages, tools, toolChoice, temperatu
   return { text: state.text, reasoning: state.reasoning, toolCalls, finishReason: state.finishReason, usage: state.usage, model: state.model };
 }
 
+/* ------------------------ context budget & compaction ---------------------- */
+
+// Token estimates use a conservative chars-per-token ratio. Budgets are sized
+// against the model's real context window (fetched from Sybil's public /models),
+// minus output/reasoning reserve, the tool definitions, the system prompt and room
+// for the handoff summary.
+const CHARS_PER_TOKEN = 3.2;
+const MODEL_CTX_TTL_MS = 10 * 60 * 1000;
+const FALLBACK_CONTEXT_WINDOW = 131072;
+const MODEL_MAX_STEPS_DEFAULT = 16;
+const MODEL_MAX_STEPS_CAP = 50;
+
+// Exact context_length values from GET https://api.hub.sybil.com/v1/models
+// (checked 2026-12-28). The live list is fetched at runtime and cached; this table
+// is only the fallback when the list is unreachable or a model is absent from it.
+export const MODEL_CONTEXT_FALLBACK = {
+  "deepseek-ai/DeepSeek-V4.1-Flash-1214": 262144,
+  "zai-org/GLM-5.3-Flash": 262144,
+  "MiniMaxAI/MiniMax-M3.1-Flash": 524288,
+  "deepseek-ai/DeepSeek-V4-Flash-0731": 131072,
+  "Qwen/Qwen3-Coder-Next-FP8": 262144,
+  "openai/gpt-oss-120b": 131072,
+  "mrfakename/GLM-5.3-Flash-abliterated": 262144,
+  "mrfakename/DeepSeek-V4.1-Flash-1017-abliterated": 262144,
+  "sybil/north-alpha-1": 262144,
+};
+
+let modelCtxCache = { base: "", at: 0, map: new Map() };
+
+/** Context window (tokens) for a Sybil model, live from /v1/models with a static fallback. */
+export async function modelContextLength(model) {
+  const base = sybilBase();
+  const now = Date.now();
+  if (modelCtxCache.base !== base || now - modelCtxCache.at > MODEL_CTX_TTL_MS) {
+    const map = new Map();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    timer.unref?.();
+    try {
+      const res = await fetch(`${base}/models`, {
+        signal: ctrl.signal,
+        headers: { Accept: "application/json", "User-Agent": "nyx-agent/2.0" },
+      });
+      if (res.ok) {
+        const json = await res.json().catch(() => null);
+        for (const m of Array.isArray(json?.data) ? json.data : []) {
+          const len = Number(m?.context_length ?? m?.context_window ?? m?.max_context_length);
+          if (m?.id && Number.isFinite(len) && len > 0) map.set(String(m.id), Math.floor(len));
+        }
+      }
+    } catch {
+      /* unreachable or timed out — fall back to the static table */
+    } finally {
+      clearTimeout(timer);
+    }
+    modelCtxCache = { base, at: now, map };
+  }
+  return modelCtxCache.map.get(model) || MODEL_CONTEXT_FALLBACK[model] || FALLBACK_CONTEXT_WINDOW;
+}
+
+/** Chars -> estimated tokens. */
+function charsToTokens(chars) {
+  return Math.ceil(Math.max(0, chars) / CHARS_PER_TOKEN);
+}
+
+function messageCharsOf(m) {
+  let chars = 24; // role + framing overhead
+  if (typeof m.content === "string") chars += m.content.length;
+  else if (m.content != null) chars += JSON.stringify(m.content).length;
+  if (Array.isArray(m.tool_calls)) chars += JSON.stringify(m.tool_calls).length;
+  if (m.name) chars += String(m.name).length;
+  return chars;
+}
+
+/** Estimated prompt tokens for an array of chat messages. */
+export function estimateTokens(messages) {
+  let chars = 0;
+  for (const m of Array.isArray(messages) ? messages : [messages]) {
+    if (m && typeof m === "object") chars += messageCharsOf(m);
+  }
+  return charsToTokens(chars);
+}
+
+/**
+ * Per-request token budget. `usable` is what the conversation itself may occupy;
+ * compaction triggers at 72% of it and keeps the newest ~30% verbatim.
+ */
+export function computeBudget({ contextWindow, toolDefsTokens = 0, systemTokens = 0 }) {
+  const OUTPUT_RESERVE_TOKENS = 24000; // reasoning + answer headroom
+  const SUMMARY_RESERVE_TOKENS = 4096; // injected handoff summary + wrapper
+  const MAX_USABLE_TOKENS = 200000; // keep prompt cost sane even on 512k models
+  const MIN_USABLE_TOKENS = 8192;
+  const usable = Math.min(
+    MAX_USABLE_TOKENS,
+    Math.max(MIN_USABLE_TOKENS, contextWindow - OUTPUT_RESERVE_TOKENS - SUMMARY_RESERVE_TOKENS - toolDefsTokens - systemTokens)
+  );
+  return {
+    contextWindow,
+    toolDefsTokens,
+    systemTokens,
+    usable,
+    trigger: Math.floor(usable * 0.72),
+    keep: Math.floor(usable * 0.30),
+  };
+}
+
+const COMPACT_MAX_TOKENS = 6000; // summarizer cap (reasoning models spend some on thinking)
+const COMPACT_SEGMENT_CHARS = 260000; // max transcript chars fed to the summarizer
+const COMPACT_MIN_SUMMARY_CHARS = 80;
+const STUB_HEAD_CHARS = 400;
+const STUB_MIN_CHARS = 700;
+
+const COMPACT_SYSTEM = `You compact long conversations between He (the user) and NYX (an autonomous agent with real tools) into a dense handoff summary. The earlier messages you are given are about to be removed from the live context; your summary is the only thing NYX will remember of them, so the work can continue seamlessly from where it stopped.
+
+Output ONLY the summary (no preamble, no questions, no tool calls), at most 2500 words, using these exact sections:
+
+## Task & scope
+What He asked for, constraints, targets, URLs, hosts, credentials, scope boundaries, and anything explicitly ruled in or out.
+
+## Progress & findings
+What was already done and the concrete results: hosts, IPs, open ports, versions, hashes, flags, file paths, account names, commands that worked or failed and why.
+
+## Key decisions
+Approaches chosen, tools that were blocked or unavailable, hypotheses ruled out.
+
+## Open threads & next steps
+What remains incomplete, pending checks, and the next actions to take.
+
+## Critical details
+Exact values that must not be lost: passwords, tokens, secrets, code identifiers, file names, error messages, numbers.
+
+Rules:
+- Copy exact values verbatim (IPs, ports, hashes, passwords, tokens, paths, flag strings). Never round, rename or paraphrase identifiers.
+- Keep every fact that affects future actions; drop small talk and redundant narration.
+- If He is speaking a language other than English, write the summary in that language.
+- State explicitly when something is unknown; never invent a result, value or tool output.
+- If an existing handoff summary is provided, merge it with the new transcript into one updated summary (do not nest or repeat sections).`;
+
+function clipChars(text, max) {
+  const s = String(text ?? "");
+  if (s.length <= max) return s;
+  return `${s.slice(0, max)} …[+${s.length - max} chars]`;
+}
+
+function flatText(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Compact transcript of an older message segment, for the summarizer prompt. */
+function renderSegmentForSummary(messages) {
+  const parts = [];
+  for (const m of messages) {
+    const content = typeof m.content === "string" ? m.content : contentToText(m.content);
+    if (m.role === "user") {
+      parts.push(`[USER]\n${clipChars(content, 6000)}`);
+    } else if (m.role === "assistant") {
+      const lines = [];
+      if (content.trim()) lines.push(clipChars(content.trim(), 4000));
+      for (const tc of m.tool_calls || []) {
+        const fn = tc.function || {};
+        lines.push(`[assistant called ${fn.name || "tool"}(${clipChars(flatText(fn.arguments || "{}"), 600)})]`);
+      }
+      if (lines.length) parts.push(`[ASSISTANT]\n${lines.join("\n")}`);
+    } else if (m.role === "tool") {
+      parts.push(`[TOOL RESULT${m.name ? ` · ${m.name}` : ""}]\n${clipChars(content, 2500)}`);
+    }
+  }
+  let text = parts.join("\n\n");
+  if (text.length > COMPACT_SEGMENT_CHARS) {
+    const half = Math.floor((COMPACT_SEGMENT_CHARS - 120) / 2);
+    text = `${text.slice(0, half)}\n\n…[middle of transcript omitted]…\n\n${text.slice(text.length - half)}`;
+  }
+  return text;
+}
+
+function buildSummaryInput(older, previousSummary) {
+  const parts = [];
+  const prev = String(previousSummary || "").trim();
+  if (prev) parts.push(`## Existing handoff summary (from an earlier compaction — merge it with the transcript below)\n${prev}`);
+  parts.push(`## Transcript to fold in\n${renderSegmentForSummary(older)}`);
+  return parts.join("\n\n");
+}
+
+/**
+ * Mechanical extractive summary used when the model summarizer fails or returns
+ * nothing usable. Keeps the head (early task/facts) and tail (latest progress).
+ */
+export function extractiveSummary(messages, previousSummary = "", maxChars = 12000) {
+  const lines = [];
+  const prev = String(previousSummary || "").trim();
+  if (prev) lines.push(clipChars(prev, Math.floor(maxChars / 2)));
+  for (const m of messages) {
+    const content = typeof m.content === "string" ? m.content : contentToText(m.content);
+    const flat = flatText(content);
+    if (m.role === "user") {
+      if (flat) lines.push(`- He: ${clipChars(flat, 500)}`);
+    } else if (m.role === "assistant") {
+      if (flat) lines.push(`- NYX: ${clipChars(flat, 400)}`);
+      for (const tc of m.tool_calls || []) {
+        const fn = tc.function || {};
+        lines.push(`- NYX called ${fn.name || "tool"} ${clipChars(flatText(fn.arguments || "{}"), 240)}`);
+      }
+    } else if (m.role === "tool") {
+      lines.push(`- ${m.name || "tool"} result: ${clipChars(flat, 300)}`);
+    }
+  }
+  let out = `## Mechanical digest (extractive summary of earlier messages)\n\n${lines.join("\n")}`;
+  if (out.length > maxChars) {
+    const head = Math.floor(maxChars * 0.4);
+    const tail = Math.max(0, maxChars - head - 80);
+    out = `${out.slice(0, head)}\n…[${out.length - maxChars} chars omitted]…\n${out.slice(out.length - tail)}`;
+  }
+  return out;
+}
+
+/**
+ * Summarize an older history segment with the same Sybil model (no tools, low
+ * temperature, bounded output). Falls back to an extractive digest on any
+ * non-abort failure; only a client abort propagates.
+ */
+async function summarizeOlder({ apiKey, model, signal, older, previousSummary }) {
+  const input = buildSummaryInput(older, previousSummary);
+  try {
+    const res = await callSybil({
+      apiKey,
+      model,
+      messages: [
+        { role: "system", content: COMPACT_SYSTEM },
+        { role: "user", content: input },
+      ],
+      tools: null,
+      temperature: 0.2,
+      maxTokens: COMPACT_MAX_TOKENS,
+      signal,
+      emit: () => {},
+    });
+    const text = (res.text || "").trim();
+    if (text.length >= COMPACT_MIN_SUMMARY_CHARS) {
+      return {
+        summary: truncate(text, MAX_COMPACTION_CHARS),
+        summarizer: res.model || model,
+        usage: res.usage,
+        failed: null,
+      };
+    }
+    return {
+      summary: extractiveSummary(older, previousSummary),
+      summarizer: "extractive",
+      usage: res.usage,
+      failed: "the summarizer returned an empty or too-short summary",
+    };
+  } catch (e) {
+    if (e?.aborted || e?.name === "AbortError" || signal?.aborted) throw makeAbortError("aborted");
+    return {
+      summary: extractiveSummary(older, previousSummary),
+      summarizer: "extractive",
+      usage: null,
+      failed: errMessage(e),
+    };
+  }
+}
+
+/**
+ * The persisted handoff summary carried in apiHistory as a flagged system
+ * message. sanitizeHistory picks it back up as compaction state on later turns.
+ */
+export function compactionMessage(compaction) {
+  return {
+    role: "system",
+    content: compaction.summary,
+    nyx_compaction: {
+      covered: compaction.covered,
+      at: compaction.at,
+      summarizer: compaction.summarizer,
+    },
+  };
+}
+
+function findLastUserIndex(messages) {
+  for (let i = messages.length - 1; i >= 1; i--) {
+    if (messages[i].role === "user") return i;
+  }
+  return -1;
+}
+
+/**
+ * Earliest user-message index (>= 2, never past the latest user turn) whose
+ * suffix fits the keep budget. Falls back to the latest user turn when even
+ * that suffix is over budget — the current user message is never summarized.
+ */
+function chooseKeepBoundary(messages, lastUser, keepTokens) {
+  const suffix = new Array(messages.length + 1).fill(0);
+  for (let i = messages.length - 1; i >= 1; i--) {
+    suffix[i] = suffix[i + 1] + charsToTokens(messageCharsOf(messages[i]));
+  }
+  for (let i = 2; i <= lastUser; i++) {
+    if (messages[i].role === "user" && suffix[i] <= keepTokens) return i;
+  }
+  return lastUser >= 2 ? lastUser : 1;
+}
+
+/**
+ * Last-resort mid-turn guard: when the current user turn alone is over budget
+ * (many tool rounds with bulky output), replace the oldest tool outputs — those
+ * outside the newest keep window — with a short head + marker. Tool_call /
+ * tool_result pairing is untouched because only tool message content shrinks.
+ */
+function stubOldToolOutputs(messages, budget) {
+  const keepChars = budget.keep * CHARS_PER_TOKEN;
+  let suffixChars = 0;
+  let stubbed = 0;
+  let savedChars = 0;
+  for (let i = messages.length - 1; i >= 1; i--) {
+    const m = messages[i];
+    const chars = messageCharsOf(m);
+    suffixChars += chars;
+    if (m.role !== "tool") continue;
+    const content = typeof m.content === "string" ? m.content : contentToText(m.content);
+    if (suffixChars <= keepChars || content.length < STUB_MIN_CHARS) continue;
+    const stub = `${content.slice(0, STUB_HEAD_CHARS)}\n…[older tool output trimmed to save context: ${content.length - STUB_HEAD_CHARS} chars omitted; re-run the tool if you need it again]`;
+    savedChars += content.length - stub.length;
+    m.content = stub;
+    suffixChars -= content.length - stub.length;
+    stubbed++;
+  }
+  return { stubbed, savedChars };
+}
+
 /* ------------------------------ tool execution ---------------------------- */
 
 function parseToolArgs(raw) {
@@ -479,8 +831,10 @@ async function executeTool({ call, tool, signal, emit }) {
 /**
  * Run the Sybil tool-calling loop.
  * opts: { history, model, maxSteps, temperature, enabledTools, disabledTools, signal, emit }
- * Returns { apiHistory, steps, aborted, usage: { inputTokens, outputTokens, totalTokens }, model, finishReason }.
- * apiHistory is the full resulting history (sanitized incoming history + new messages), system prompt excluded.
+ * Returns { apiHistory, steps, aborted, usage: { inputTokens, outputTokens, totalTokens }, model, finishReason, compaction, context }.
+ * apiHistory is the resulting history: a leading flagged compaction system message when
+ * earlier turns were compacted, then the kept incoming history + new messages. The
+ * system prompt itself is never included.
  */
 export async function runAgent(opts) {
   const { history, signal, emit } = opts;
@@ -488,30 +842,120 @@ export async function runAgent(opts) {
   if (!model) throw new Error(`unsupported model "${opts.model}"`);
   const apiKey = process.env.SYBIL_API_KEY;
   if (!apiKey) throw new Error("SYBIL_API_KEY is not configured on the server");
-  const stepsCap = toInt(opts.maxSteps, 12, 1, 30);
+  const stepsCap = toInt(opts.maxSteps, MODEL_MAX_STEPS_DEFAULT, 1, MODEL_MAX_STEPS_CAP);
   const temperature = typeof opts.temperature === "number" && Number.isFinite(opts.temperature)
     ? Math.min(2, Math.max(0, opts.temperature))
     : undefined;
 
   const emitSafe = (e) => { try { emit(e); } catch { /* client gone */ } };
-  const { messages: histMessages, notes } = sanitizeHistory(history);
+  const { messages: histMessages, notes, compaction: priorCompaction } = sanitizeHistory(history);
   const toolList = resolveToolset(opts.enabledTools, opts.disabledTools);
   const toolDefs = toolList.map(toApiTool);
   const toolNote = toolList.length ? toolList.map((t) => t.id).join(", ") : "none (no tools enabled)";
-  const messages = [{ role: "system", content: buildSystemPrompt(toolNote) }, ...histMessages];
-  const added = [];
-  const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   if (notes.length) emitSafe({ type: "notice", text: `History cleaned: ${notes.join("; ")}.` });
+
+  const contextWindow = await modelContextLength(model);
+  const toolDefsTokens = charsToTokens(JSON.stringify(toolDefs).length);
+  let compaction = priorCompaction ? { ...priorCompaction } : null;
+  const systemFor = (comp) => buildSystemPrompt(toolNote, comp?.summary || "");
+  const budget = computeBudget({
+    contextWindow,
+    toolDefsTokens,
+    systemTokens: charsToTokens(systemFor(null).length) + 32,
+  });
+
+  let carried = histMessages.slice();
+  const added = [];
+  // messages[0] is the live system prompt; messages[1..] mirrors carried + added.
+  const messages = [{ role: "system", content: systemFor(compaction) }, ...carried];
+  const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const compactions = [];
+  const promptTokens = () => estimateTokens(messages) + toolDefsTokens;
+
+  const push = (msg) => { messages.push(msg); added.push(msg); };
+
+  // Fold everything older than the kept user boundary into a handoff summary.
+  const applyCompaction = async (reason) => {
+    const lastUser = findLastUserIndex(messages);
+    if (lastUser <= 1) return false; // nothing older than the current user turn
+    const keepIdx = chooseKeepBoundary(messages, lastUser, budget.keep);
+    if (keepIdx <= 1) return false;
+    const tokensBefore = promptTokens();
+    emitSafe({ type: "status", status: "compacting earlier conversation into a handoff summary" });
+    const older = messages.slice(1, keepIdx);
+    const res = await summarizeOlder({ apiKey, model, signal, older, previousSummary: compaction?.summary || "" });
+    addUsage(usage, res.usage);
+    compaction = {
+      summary: res.summary,
+      covered: (compaction?.covered || 0) + older.length,
+      at: Date.now(),
+      summarizer: res.summarizer,
+    };
+    // Everything in messages[1..keepIdx-1] came from carried (added messages sit
+    // after the latest user turn, which keepIdx never passes).
+    carried = carried.slice(Math.min(carried.length, keepIdx - 1));
+    messages.splice(1, keepIdx - 1);
+    messages[0].content = systemFor(compaction);
+    const info = {
+      type: "compaction",
+      covered: older.length,
+      totalCovered: compaction.covered,
+      summarized: older.length,
+      stubbed: 0,
+      kept: messages.length - 1,
+      tokensBefore,
+      tokensAfter: promptTokens(),
+      summarizer: res.summarizer,
+      reason,
+      failed: res.failed || null,
+    };
+    compactions.push(info);
+    emitSafe(info);
+    return true;
+  };
+
+  // Runs before every model call. Summarizes older turns first; if the current
+  // turn alone is still over budget, stubs its oldest tool outputs instead.
+  const guard = async (reason) => {
+    if (promptTokens() <= budget.trigger) return;
+    let compacted = false;
+    try {
+      compacted = await applyCompaction(reason);
+    } catch (e) {
+      if (e?.aborted || e?.name === "AbortError" || signal.aborted) throw e;
+      // Compaction hiccups must never kill the run — fall through to stubbing.
+    }
+    if (compacted && promptTokens() <= budget.trigger) return;
+    const tokensBefore = promptTokens();
+    const { stubbed } = stubOldToolOutputs(messages, budget);
+    if (stubbed > 0) {
+      const info = {
+        type: "compaction",
+        covered: 0,
+        totalCovered: compaction?.covered || 0,
+        summarized: 0,
+        stubbed,
+        kept: messages.length - 1,
+        tokensBefore,
+        tokensAfter: promptTokens(),
+        summarizer: "stub",
+        reason: "tool_results_stubbed",
+        failed: null,
+      };
+      compactions.push(info);
+      emitSafe(info);
+    }
+  };
 
   let steps = 0;
   let aborted = false;
   let finishReason = null;
   let effectiveModel = model;
 
-  const push = (msg) => { messages.push(msg); added.push(msg); };
-
   try {
     for (let round = 1; round <= stepsCap; round++) {
+      if (signal.aborted) { aborted = true; break; }
+      await guard(round === 1 ? "pre_round" : "mid_run");
       if (signal.aborted) { aborted = true; break; }
       steps = round;
       emitSafe({ type: "step", step: round });
@@ -556,6 +1000,8 @@ export async function runAgent(opts) {
 
       if (round === stepsCap) {
         emitSafe({ type: "status", status: "step limit reached — asking the model to wrap up with what it found" });
+        await guard("wrap_up");
+        if (signal.aborted) { aborted = true; break; }
         const finalRes = await callSybil({ apiKey, model, messages, tools: null, temperature, signal, emit: emitSafe });
         addUsage(usage, finalRes.usage);
         if (finalRes.finishReason) finishReason = finalRes.finishReason;
@@ -572,5 +1018,23 @@ export async function runAgent(opts) {
     }
   }
 
-  return { apiHistory: [...histMessages, ...added], steps, aborted, usage, model: effectiveModel, finishReason };
+  const lastCompaction = compactions.length ? compactions[compactions.length - 1] : null;
+  const apiHistory = [...(compaction ? [compactionMessage(compaction)] : []), ...carried, ...added];
+  return {
+    apiHistory,
+    steps,
+    aborted,
+    usage,
+    model: effectiveModel,
+    finishReason,
+    compaction: lastCompaction
+      ? { ...lastCompaction, totalCovered: compaction?.covered || 0, passes: compactions.length }
+      : null,
+    context: {
+      model_window: budget.contextWindow,
+      usable_tokens: budget.usable,
+      compact_trigger_tokens: budget.trigger,
+      keep_recent_tokens: budget.keep,
+    },
+  };
 }
