@@ -1,5 +1,6 @@
 import { allTools, getTool } from "./registry.js";
 import { buildSystemPrompt } from "./prompt.js";
+import { effectiveScope, roeViolation } from "./ops.js";
 import { errMessage, randomId, toInt, truncate } from "./lib/util.js";
 
 const SYBIL_DEFAULT_BASE = "https://api.hub.sybil.com/v1";
@@ -793,7 +794,13 @@ function safeStringify(value) {
 const MODEL_TOOL_RESULT_CHARS = 20000;
 const EVENT_TOOL_RESULT_CHARS = 24000;
 
-async function executeTool({ call, tool, signal, emit }) {
+/** Wrap a tool result as untrusted data before it is fed back to the model. */
+function wrapToolOutputForModel(name, body) {
+  const safeBody = String(body ?? "").replace(/<\/untrusted_tool_output/gi, "<\\/untrusted_tool_output");
+  return `<untrusted_tool_output tool="${name}">\n${safeBody}\n</untrusted_tool_output>`;
+}
+
+async function executeTool({ call, tool, signal, emit, scope }) {
   const startedAt = Date.now();
   emit({ type: "tool_call", call: { id: call.id, name: call.name, args: call.args, status: "running", startedAt } });
   const finish = (status, payload) => {
@@ -803,6 +810,9 @@ async function executeTool({ call, tool, signal, emit }) {
     return rec;
   };
   if (!tool) return finish("error", { error: `unknown tool "${call.name}"` });
+  // Rules of Engagement: active-group tools are blocked before execution for out-of-scope targets.
+  const blocked = roeViolation(tool, call.args, scope);
+  if (blocked) return finish("error", { error: blocked });
   const timeoutMs = tool.timeoutMs || 60000;
   const abortPromise = new Promise((_, reject) => {
     if (signal.aborted) reject(new Error("aborted"));
@@ -813,7 +823,7 @@ async function executeTool({ call, tool, signal, emit }) {
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`tool "${call.name}" timed out after ${timeoutMs}ms`)), timeoutMs);
     });
-    const runPromise = Promise.resolve().then(() => tool.execute(call.args, { signal, callId: call.id }));
+    const runPromise = Promise.resolve().then(() => tool.execute(call.args, { signal, callId: call.id, scope }));
     // keep rejection of the tool promise from bubbling as unhandled if timeout/abort wins the race
     runPromise.catch(() => {});
     const result = await Promise.race([runPromise, timeoutPromise, abortPromise]);
@@ -830,7 +840,8 @@ async function executeTool({ call, tool, signal, emit }) {
 
 /**
  * Run the Sybil tool-calling loop.
- * opts: { history, model, maxSteps, temperature, enabledTools, disabledTools, signal, emit }
+ * opts: { history, model, maxSteps, temperature, enabledTools, disabledTools, scope, signal, emit }
+ * opts.scope: optional Rules of Engagement { allow[], deny[] } that overrides the global roe_scope for this run.
  * Returns { apiHistory, steps, aborted, usage: { inputTokens, outputTokens, totalTokens }, model, finishReason, compaction, context }.
  * apiHistory is the resulting history: a leading flagged compaction system message when
  * earlier turns were compacted, then the kept incoming history + new messages. The
@@ -848,6 +859,7 @@ export async function runAgent(opts) {
     : undefined;
 
   const emitSafe = (e) => { try { emit(e); } catch { /* client gone */ } };
+  const scope = effectiveScope(opts.scope);
   const { messages: histMessages, notes, compaction: priorCompaction } = sanitizeHistory(history);
   const toolList = resolveToolset(opts.enabledTools, opts.disabledTools);
   const toolDefs = toolList.map(toApiTool);
@@ -988,10 +1000,10 @@ export async function runAgent(opts) {
           rec = { id: tc.id, name: tc.name, args: {}, status: "error", error: parseError, startedAt, endedAt: Date.now() };
           emitSafe({ type: "tool_result", call: rec });
         } else {
-          rec = await executeTool({ call: { id: tc.id, name: tc.name, args }, tool: getTool(tc.name), signal, emit: emitSafe });
+          rec = await executeTool({ call: { id: tc.id, name: tc.name, args }, tool: getTool(tc.name), signal, emit: emitSafe, scope });
         }
         const toolContent = rec.status === "done"
-          ? truncate(rec.result ?? "", MODEL_TOOL_RESULT_CHARS)
+          ? wrapToolOutputForModel(tc.name, truncate(rec.result ?? "", MODEL_TOOL_RESULT_CHARS))
           : JSON.stringify({ error: rec.error || "tool failed" });
         push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: toolContent });
         if (signal.aborted) { aborted = true; break; }

@@ -9,6 +9,7 @@ export const GROUP_LABELS = {
   code: "Code Execution",
   kali: "Kali Box",
   meta: "Agent Utilities",
+  ops: "Sub-agents & Ops",
 };
 
 const tools = [];

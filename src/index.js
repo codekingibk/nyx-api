@@ -2,6 +2,9 @@ import express from "express";
 import { allTools, getTool, GROUP_LABELS, publicCatalog } from "./registry.js";
 import { runAgent, resolveModel, SYBIL_MODELS, DEFAULT_MODEL } from "./agent.js";
 import { skillCatalog, skillCount, skillFileCount } from "./skills.js";
+import { listPrexzy, prexzyEndpointCount, prexzyStatus } from "./prexzy.js";
+import { SUBAGENT_PREFERRED_ENDPOINTS, SUBAGENT_ROLE_IDS, subagentRoles } from "./subagent.js";
+import { effectiveScope } from "./ops.js";
 import { errMessage } from "./lib/util.js";
 
 // Tool modules self-register with the registry on import.
@@ -38,9 +41,12 @@ import "./tools/osint-misc.js";
 import "./tools/osint-pwned.js";
 import "./tools/osint-subdomains.js";
 import "./tools/skills.js";
+import "./tools/prexzy.js";
+import "./tools/subagent.js";
+import "./tools/ops.js";
 
 const SERVICE = "nyx-api";
-const VERSION = "2.3.0";
+const VERSION = "3.0.0";
 const JSON_LIMIT = "16mb";
 
 const app = express();
@@ -143,9 +149,11 @@ app.get("/", (req, res) => {
     service: SERVICE,
     version: VERSION,
     description: "NYX offensive agent backend — live hacking + OSINT tool library and Sybil model proxy.",
-    endpoints: ["GET /health", "GET /api/tools", "GET /api/skills", "POST /api/tool", "POST /api/agent"],
+    endpoints: ["GET /health", "GET /api/tools", "GET /api/skills", "GET /api/prexzy", "GET /api/agents", "POST /api/tool", "POST /api/agent"],
     tools: allTools().length,
     skills: skillCount(),
+    subagents: SUBAGENT_ROLE_IDS.length,
+    prexzy_endpoints: prexzyEndpointCount(),
     default_model: DEFAULT_MODEL,
     models: SYBIL_MODELS,
   });
@@ -158,10 +166,27 @@ app.get("/health", (req, res) => {
     version: VERSION,
     tools: allTools().length,
     skills: skillCount(),
+    subagents: SUBAGENT_ROLE_IDS.length,
+    prexzy: prexzyEndpointCount(),
     sybil_configured: Boolean(process.env.SYBIL_API_KEY),
     default_model: DEFAULT_MODEL,
     uptime_s: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
+  });
+});
+
+app.get("/api/prexzy", (req, res) => {
+  const list = listPrexzy({ limit: 92 });
+  res.json({ ok: true, ...prexzyStatus(), endpoints: list.endpoints });
+});
+
+app.get("/api/agents", (req, res) => {
+  res.json({
+    ok: true,
+    count: SUBAGENT_ROLE_IDS.length,
+    roles: subagentRoles(),
+    pool: prexzyStatus(),
+    preferred_endpoints: SUBAGENT_PREFERRED_ENDPOINTS,
   });
 });
 
@@ -198,7 +223,8 @@ app.post("/api/tool", async (req, res) => {
   const onClose = () => { if (!res.writableEnded) clientGone = true; };
   res.on("close", onClose);
   try {
-    const runPromise = Promise.resolve().then(() => tool.execute(args, { callId: id }));
+    const scope = effectiveScope(body.scope);
+    const runPromise = Promise.resolve().then(() => tool.execute(args, { callId: id, scope }));
     runPromise.catch(() => {});
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`tool "${id}" timed out after ${tool.timeoutMs || 60000}ms`)), timeoutMs);
@@ -280,6 +306,7 @@ app.post("/api/agent", async (req, res) => {
       temperature: body.temperature,
       enabledTools: body.enabledTools,
       disabledTools: body.disabledTools,
+      scope: body.scope,
       signal: ctrl.signal,
       emit: send,
     });
