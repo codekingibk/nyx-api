@@ -1,6 +1,7 @@
 import express from "express";
 import { allTools, getTool, GROUP_LABELS, publicCatalog } from "./registry.js";
 import { runAgent, resolveModel, SYBIL_MODELS, DEFAULT_MODEL } from "./agent.js";
+import { skillCatalog, skillCount, skillFileCount } from "./skills.js";
 import { errMessage } from "./lib/util.js";
 
 // Tool modules self-register with the registry on import.
@@ -36,9 +37,10 @@ import "./tools/osint-metadata.js";
 import "./tools/osint-misc.js";
 import "./tools/osint-pwned.js";
 import "./tools/osint-subdomains.js";
+import "./tools/skills.js";
 
 const SERVICE = "nyx-api";
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 const JSON_LIMIT = "16mb";
 
 const app = express();
@@ -141,8 +143,9 @@ app.get("/", (req, res) => {
     service: SERVICE,
     version: VERSION,
     description: "NYX offensive agent backend — live hacking + OSINT tool library and Sybil model proxy.",
-    endpoints: ["GET /health", "GET /api/tools", "POST /api/tool", "POST /api/agent"],
+    endpoints: ["GET /health", "GET /api/tools", "GET /api/skills", "POST /api/tool", "POST /api/agent"],
     tools: allTools().length,
+    skills: skillCount(),
     default_model: DEFAULT_MODEL,
     models: SYBIL_MODELS,
   });
@@ -154,6 +157,7 @@ app.get("/health", (req, res) => {
     service: SERVICE,
     version: VERSION,
     tools: allTools().length,
+    skills: skillCount(),
     sybil_configured: Boolean(process.env.SYBIL_API_KEY),
     default_model: DEFAULT_MODEL,
     uptime_s: Math.round(process.uptime()),
@@ -164,6 +168,11 @@ app.get("/health", (req, res) => {
 app.get("/api/tools", (req, res) => {
   const tools = publicCatalog();
   res.json({ ok: true, count: tools.length, groups: GROUP_LABELS, tools });
+});
+
+app.get("/api/skills", (req, res) => {
+  const cat = skillCatalog();
+  res.json({ ok: true, count: cat.count, file_count: skillFileCount(), domains: cat.domains, skills: cat.skills });
 });
 
 app.post("/api/tool", async (req, res) => {

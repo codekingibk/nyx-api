@@ -18,12 +18,13 @@ Environment:
 | `SYBIL_BASE_URL` | no | Override the Sybil API base URL |
 | `SYBIL_MODEL` | no | Unused fallback; model is chosen per request |
 
-No other secrets are needed. The 92 tools use only public endpoints (DNS, crt.sh, Pwned Passwords range API, Sourcegraph, GitHub API, Wandbox, Paiza.io, mempool.space, Blockscout, QasimDev, etc.). HIBP account/paste lookups take an optional per-call `api_key` argument.
+No other secrets are needed. The 96 tools use only public endpoints (DNS, crt.sh, Pwned Passwords range API, Sourcegraph, GitHub API, Wandbox, Paiza.io, mempool.space, Blockscout, QasimDev, etc.). HIBP account/paste lookups take an optional per-call `api_key` argument.
 
 ## Endpoints
 
-- `GET /health` → `{ ok, service, version, tools, sybil_configured, uptime_s }`
+- `GET /health` → `{ ok, service, version, tools, skills, sybil_configured, uptime_s }`
 - `GET /api/tools` → `{ ok, count, groups, tools: [{ id, label, group, brief, description, parameters }] }`
+- `GET /api/skills` → `{ ok, count, file_count, domains: [{ domain, count }], skills: [{ slug, name, title, group, domain, description, when_to_use, subdomain, mitre_attack, files, bytes }] }`
 - `POST /api/tool` `{ id, args }` → `{ ok: true, id, result, elapsed_ms }` or `{ ok: false, error }`
 - `POST /api/agent` SSE stream.
   - Body: `{ history, model?, maxSteps?, temperature?, enabledTools?, disabledTools? }` — `history` is the client `apiHistory` (system prompts are never taken from the client; the one exception is a flagged compaction summary, see below). `maxSteps` defaults to 16, clamped to 1–50.
@@ -34,8 +35,8 @@ No other secrets are needed. The 92 tools use only public endpoints (DNS, crt.sh
 
 ## Context budget & auto-compaction
 
-- Budget per request: `min(200000, context_window − 24000 output reserve − 4096 summary reserve − tool definitions (~30.4k tokens for all 94 tools) − system prompt (~4.5k tokens))`. Context windows come from Sybil's public `GET /v1/models` (`context_length`, cached 10 min) with a static fallback table: DeepSeek V4.1 Flash 1214 / GLM 5.3 Flash / Qwen3 Coder Next / GLM & DeepSeek abliterated / North Alpha 1 = 262,144; MiniMax M3.1 Flash = 524,288; GPT-OSS 120B and DeepSeek V4 Flash 0731 = 131,072.
-- Token estimates use `ceil(chars / 3.2)`. Usable conversation budget: 199,120 tokens on 262k models (trigger 143,366 / keep 59,736), 200,000 on MiniMax (144,000 / 60,000), 68,048 on 128k models (48,994 / 20,414).
+- Budget per request: `min(200000, context_window − 24000 output reserve − 4096 summary reserve − tool definitions (~31.3k tokens for all 96 tools) − system prompt (~4.6k tokens))`. Context windows come from Sybil's public `GET /v1/models` (`context_length`, cached 10 min) with a static fallback table: DeepSeek V4.1 Flash 1214 / GLM 5.3 Flash / Qwen3 Coder Next / GLM & DeepSeek abliterated / North Alpha 1 = 262,144; MiniMax M3.1 Flash = 524,288; GPT-OSS 120B and DeepSeek V4 Flash 0731 = 131,072.
+- Token estimates use `ceil(chars / 3.2)`. Usable conversation budget: 198,163 tokens on 262k models (trigger 142,677 / keep 59,448), 200,000 on MiniMax (144,000 / 60,000), 67,091 on 128k models (48,305 / 20,127).
 - At 72% of the usable budget the agent compacts: older messages before a `user` boundary are summarized by the same model (`max_tokens: 6000`, `temperature: 0.2`, no tools) into a structured handoff summary; the newest ~30% of budget (and always the current user turn) stays verbatim. Summarizer failure falls back to a mechanical extractive digest (`summarizer: "extractive"`).
 - The summary is stored in `apiHistory` as `{ role: "system", content, nyx_compaction: { covered, at, summarizer } }`, re-injected into the system prompt inside `<conversation_compaction>` on later turns, and folded into the next summary when compaction runs again.
 - Mid-run guard before every model round (and before the step-limit wrap-up). If the current user turn alone is over budget, the oldest tool outputs outside the keep window are stubbed to a 400-char head + marker; `tool_call`/`tool_result` pairing is never broken.
@@ -47,7 +48,16 @@ Default `deepseek-ai/DeepSeek-V4.1-Flash-1214`; also `zai-org/GLM-5.3-Flash`, `M
 
 ## Tool groups
 
-`recon` (19), `network` (6), `web` (30), `services` (12), `intel` (OSINT, 18), `crypto` (4), `payloads` (1), `code` (1), `meta` (1) — 92 total. OSINT tools: `hackertarget_osint`, `subdomain_permutation`, `pwned_check`, `code_search`, `dork_generator`, `email_osint`, `file_metadata`, `mac_lookup`, `wallet_osint`, plus the existing `intel.js` tools (`cve_lookup`, `exploit_search`, `ip_intel`, `asn_lookup`, `web_search`, `username_osint`, `github_recon`, `urlscan_search`, `qasim_api`).
+`recon` (19), `network` (6), `web` (30), `services` (12), `intel` (OSINT, 18), `crypto` (4), `payloads` (1), `code` (1), `kali` (2), `meta` (3: `tool_catalog`, `skill_search`, `load_skill`) — 96 total. OSINT tools: `hackertarget_osint`, `subdomain_permutation`, `pwned_check`, `code_search`, `dork_generator`, `email_osint`, `file_metadata`, `mac_lookup`, `wallet_osint`, plus the `intel.js` tools (`cve_lookup`, `exploit_search`, `ip_intel`, `asn_lookup`, `web_search`, `username_osint`, `github_recon`, `urlscan_search`, `qasim_api`).
+
+## Skillbook (`skill_search` / `load_skill`)
+
+`src/skills/` vendors the Decepticon SKILL.md playbook library (github.com/BitterSecurity/Decepticon, revision `63a4883`, Apache-2.0, see `src/skills/NOTICE.md`): **328 playbooks / 608 files** across 19 `standard/` domains (exploit 69, analyst 36, reverser 22, cloud 21, recon 18, soundwave 17, post-exploit 15, ad 13, iot 13, phisher 12, contracts 11, wireless 9, mobile 6, decepticon 5, dfir 2, ics 2, osint 2, supply-chain 2, finding_reporter 1) plus `plugins/` (llm-redteam 16, verifier 3, detector/exploiter/patcher/scanner/vulnresearch 1 each) and `shared/` (adversary-emulation 23, defense-evasion, finding-protocol, opsec, references, stealth-infra).
+
+- `src/skills.js` indexes every `SKILL.md` at boot: frontmatter `name`, `description` (including folded `>` blocks), `metadata.when_to_use`, `metadata.subdomain`, `metadata.mitre_attack`, `metadata.tags`, first `#` heading, slug (path without `standard/`), and reference file list. 328 skills indexed with 0 missing names/descriptions/triggers.
+- `skill_search({ query?, domain?, group?, limit? })` — token match across slug/name/description/triggers/subdomain/MITRE/tags with hyphen-insensitive matching (`wifi` hits `Wi-Fi`), ranked results (default 12, max 40); no query lists 32 domain buckets.
+- `load_skill({ skill, file? })` — resolves slug, bare name, suffix or `standard/`-prefixed ref (ambiguous refs list candidates), returns `SKILL.md` or a reference file inside the skill folder (cap 60,000 chars, path traversal blocked) plus the folder file list and a tool-mapping note (`bash` -> `kali_exec`, `read_file` -> files on the box, Decepticon graph/opplan/agent tools ignored).
+- The system prompt carries a `<skillbook_domains>` block telling the model to search + load the right playbook before improvising. On-demand loading adds ~1,300 chars to the prompt and ~0.9k tool-def tokens to the context budget; skill bodies only enter context when the model calls `load_skill`.
 
 ## Code execution (`run_code`)
 
