@@ -795,12 +795,12 @@ const MODEL_TOOL_RESULT_CHARS = 20000;
 const EVENT_TOOL_RESULT_CHARS = 24000;
 
 /** Wrap a tool result as untrusted data before it is fed back to the model. */
-function wrapToolOutputForModel(name, body) {
+export function wrapToolOutputForModel(name, body) {
   const safeBody = String(body ?? "").replace(/<\/untrusted_tool_output/gi, "<\\/untrusted_tool_output");
   return `<untrusted_tool_output tool="${name}">\n${safeBody}\n</untrusted_tool_output>`;
 }
 
-async function executeTool({ call, tool, signal, emit, scope }) {
+export async function executeTool({ call, tool, signal, emit, scope }) {
   const startedAt = Date.now();
   emit({ type: "tool_call", call: { id: call.id, name: call.name, args: call.args, status: "running", startedAt } });
   const finish = (status, payload) => {

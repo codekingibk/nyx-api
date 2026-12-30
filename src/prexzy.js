@@ -5,7 +5,31 @@ import { PREXZY_AI_ENDPOINTS, PREXZY_BASE_URL } from "./prexzy-catalog.js";
 const BASE = (process.env.PREXZY_BASE_URL || PREXZY_BASE_URL).replace(/\/+$/, "");
 const COOLDOWN_MS = 3 * 60 * 1000;
 const CHAT_KINDS = new Set(["chat"]);
-const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) nyx-agent/3.0";
+const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) nyx-agent/3.1";
+
+// Prexzy sits behind nginx with an 8 KB request-line limit, and its endpoints carry the prompt
+// in the query string. URLSearchParams percent-encodes far too aggressively for multi-KB prompts
+// (colons, commas, slashes triple in size), so encode query values minimally like qasim.ts:
+// keep RFC 3986 query-safe chars literal, spaces as "+", percent-encode only what must be encoded.
+// Literal plus, ampersand, equals, hash and percent are always encoded so they are never misread.
+const QUERY_SAFE = /[A-Za-z0-9\-._~!$()*,;:@/?]/;
+
+export function encodePrexzyQueryValue(value) {
+  const s = typeof value === "string" ? value.toWellFormed() : String(value ?? "").toWellFormed();
+  let out = "";
+  for (const ch of s) {
+    if (ch === " ") out += "+";
+    else if (ch === "'") out += "%27"; // encodeURIComponent leaves ' alone; encode it explicitly
+    else if (QUERY_SAFE.test(ch)) out += ch;
+    else out += encodeURIComponent(ch);
+  }
+  return out;
+}
+
+/** Exact encoded length of `param=value` in a Prexzy query string (what fitQueryValue caps). */
+export function prexzyQueryLength(param, value) {
+  return `${encodeURIComponent(String(param || "prompt"))}=${encodePrexzyQueryValue(value)}`.length;
+}
 
 const runtime = new Map();
 function rt(path) {
@@ -156,20 +180,28 @@ export function resolvePrexzyEndpoint(ref) {
 // Prexzy sits behind nginx with an 8 KB request-line limit, and its endpoints carry the prompt
 // in the query string. Keep the URL-encoded query comfortably under that cap.
 const MAX_QUERY_CHARS = 7400;
+export const PREXZY_MAX_QUERY_CHARS = MAX_QUERY_CHARS;
 
 function fitQueryValue(param, value) {
-  let qs = new URLSearchParams({ [param]: value }).toString();
-  if (qs.length <= MAX_QUERY_CHARS) return { value, qs, truncated: false };
+  const key = encodeURIComponent(param || "prompt");
+  const text = String(value ?? "").toWellFormed();
+  let qs = `${key}=${encodePrexzyQueryValue(text)}`;
+  if (qs.length <= MAX_QUERY_CHARS) return { value: text, qs, truncated: false };
   // Binary-search the longest prefix that still encodes within the cap.
   let lo = 0;
-  let hi = value.length;
+  let hi = text.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const q = new URLSearchParams({ [param]: value.slice(0, mid) }).toString();
+    const q = `${key}=${encodePrexzyQueryValue(text.slice(0, mid))}`;
     if (q.length <= MAX_QUERY_CHARS) lo = mid;
     else hi = mid - 1;
   }
-  return { value: value.slice(0, lo), qs: new URLSearchParams({ [param]: value.slice(0, lo) }).toString(), truncated: true };
+  // Never split a surrogate pair at the boundary.
+  if (lo > 0 && lo < text.length) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo--;
+  }
+  return { value: text.slice(0, lo), qs: `${key}=${encodePrexzyQueryValue(text.slice(0, lo))}`, truncated: true };
 }
 
 async function callEndpoint(entry, input, { timeoutMs, signal } = {}) {

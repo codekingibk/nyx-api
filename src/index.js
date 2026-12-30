@@ -3,6 +3,7 @@ import { allTools, getTool, GROUP_LABELS, publicCatalog } from "./registry.js";
 import { runAgent, resolveModel, SYBIL_MODELS, DEFAULT_MODEL } from "./agent.js";
 import { skillCatalog, skillCount, skillFileCount } from "./skills.js";
 import { listPrexzy, prexzyEndpointCount, prexzyStatus } from "./prexzy.js";
+import { isPrexzyModel, prexzyModelIds, resolvePrexzyModel, runPrexzyAgent } from "./prexzy-agent.js";
 import { SUBAGENT_PREFERRED_ENDPOINTS, SUBAGENT_ROLE_IDS, subagentRoles } from "./subagent.js";
 import { effectiveScope } from "./ops.js";
 import { errMessage } from "./lib/util.js";
@@ -46,7 +47,7 @@ import "./tools/subagent.js";
 import "./tools/ops.js";
 
 const SERVICE = "nyx-api";
-const VERSION = "3.0.0";
+const VERSION = "3.1.0";
 const JSON_LIMIT = "16mb";
 
 const app = express();
@@ -148,14 +149,16 @@ app.get("/", (req, res) => {
     ok: true,
     service: SERVICE,
     version: VERSION,
-    description: "NYX offensive agent backend — live hacking + OSINT tool library and Sybil model proxy.",
+    description: "NYX offensive agent backend — live hacking + OSINT tool library, Sybil model proxy and Prexzy free-pool agent.",
     endpoints: ["GET /health", "GET /api/tools", "GET /api/skills", "GET /api/prexzy", "GET /api/agents", "POST /api/tool", "POST /api/agent"],
     tools: allTools().length,
     skills: skillCount(),
     subagents: SUBAGENT_ROLE_IDS.length,
     prexzy_endpoints: prexzyEndpointCount(),
+    prexzy_models: prexzyModelIds().length,
     default_model: DEFAULT_MODEL,
     models: SYBIL_MODELS,
+    prexzy_model_ids: prexzyModelIds(),
   });
 });
 
@@ -168,6 +171,7 @@ app.get("/health", (req, res) => {
     skills: skillCount(),
     subagents: SUBAGENT_ROLE_IDS.length,
     prexzy: prexzyEndpointCount(),
+    prexzy_models: prexzyModelIds().length,
     sybil_configured: Boolean(process.env.SYBIL_API_KEY),
     default_model: DEFAULT_MODEL,
     uptime_s: Math.round(process.uptime()),
@@ -177,7 +181,7 @@ app.get("/health", (req, res) => {
 
 app.get("/api/prexzy", (req, res) => {
   const list = listPrexzy({ limit: 92 });
-  res.json({ ok: true, ...prexzyStatus(), endpoints: list.endpoints });
+  res.json({ ok: true, ...prexzyStatus(), models: prexzyModelIds(), endpoints: list.endpoints });
 });
 
 app.get("/api/agents", (req, res) => {
@@ -246,16 +250,28 @@ app.post("/api/agent", async (req, res) => {
   const ip = clientIp(req);
   const body = req.body && typeof req.body === "object" ? req.body : {};
 
-  if (!process.env.SYBIL_API_KEY) {
-    return res.status(503).json({ ok: false, error: "SYBIL_API_KEY is not configured on the server." });
-  }
-  const model = resolveModel(body.model);
-  if (!model) {
-    return res.status(400).json({
-      ok: false,
-      error: `unsupported model "${body.model}"`,
-      models: SYBIL_MODELS.map((m) => m.id),
-    });
+  // Prexzy models run the same agent loop as a free pool (no Sybil key needed);
+  // everything else resolves against the Sybil allowlist.
+  let prexzyModel = null;
+  let sybilModel = null;
+  if (isPrexzyModel(body.model)) {
+    try {
+      prexzyModel = resolvePrexzyModel(body.model);
+    } catch (e) {
+      return res.status(400).json({ ok: false, error: errMessage(e), models: prexzyModelIds() });
+    }
+  } else {
+    if (!process.env.SYBIL_API_KEY) {
+      return res.status(503).json({ ok: false, error: "SYBIL_API_KEY is not configured on the server." });
+    }
+    sybilModel = resolveModel(body.model);
+    if (!sybilModel) {
+      return res.status(400).json({
+        ok: false,
+        error: `unsupported model "${body.model}"`,
+        models: [...SYBIL_MODELS.map((m) => m.id), ...prexzyModelIds()],
+      });
+    }
   }
   if (!Array.isArray(body.history)) {
     return res.status(400).json({ ok: false, error: "history must be an array of chat messages" });
@@ -299,17 +315,28 @@ app.post("/api/agent", async (req, res) => {
 
   const started = Date.now();
   try {
-    const result = await runAgent({
-      history: body.history,
-      model,
-      maxSteps: body.maxSteps,
-      temperature: body.temperature,
-      enabledTools: body.enabledTools,
-      disabledTools: body.disabledTools,
-      scope: body.scope,
-      signal: ctrl.signal,
-      emit: send,
-    });
+    const result = prexzyModel
+      ? await runPrexzyAgent({
+          history: body.history,
+          model: prexzyModel.id,
+          maxSteps: body.maxSteps,
+          enabledTools: body.enabledTools,
+          disabledTools: body.disabledTools,
+          scope: body.scope,
+          signal: ctrl.signal,
+          emit: send,
+        })
+      : await runAgent({
+          history: body.history,
+          model: sybilModel,
+          maxSteps: body.maxSteps,
+          temperature: body.temperature,
+          enabledTools: body.enabledTools,
+          disabledTools: body.disabledTools,
+          scope: body.scope,
+          signal: ctrl.signal,
+          emit: send,
+        });
     if (!clientGone) {
       const compactNote = result.compaction ? ` compacted=${result.compaction.totalCovered} (${result.compaction.summarizer})` : "";
       console.log(`${new Date().toISOString()} AGENT done model=${result.model} steps=${result.steps} aborted=${result.aborted} msgs=${result.apiHistory.length}${compactNote} elapsed=${Date.now() - started}ms`);
